@@ -39,7 +39,7 @@ export default function Auth() {
       <div className={styles.authContainer}>
         <div className={styles.logo}>
           <div className={styles.logoText}>
-            Yelshanka<span className={styles.logoAccent}>Club</span>
+            Автосервис
           </div>
         </div>
 

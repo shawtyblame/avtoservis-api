@@ -37,7 +37,7 @@ export default function GalleryItem() {
       .then(commentsData => {
         const commentsMap = {};
         commentsData.forEach(c => {
-          commentsMap[c.image_id] = c;
+          commentsMap[c.image_fk_id || c.image_id] = c;
         });
         setComments(commentsMap);
       })
@@ -55,7 +55,7 @@ export default function GalleryItem() {
         'Authorization': `Bearer ${localStorage.getItem('token')}`
       },
       body: JSON.stringify({
-        image_id: imageId,
+        image_fk_id: imageId,
         comment_ru: commentText
       })
     })
@@ -63,7 +63,7 @@ export default function GalleryItem() {
       .then(updatedComments => {
         const commentsMap = {};
         updatedComments.forEach(c => {
-          commentsMap[c.image_id] = c;
+          commentsMap[c.image_fk_id || c.image_id] = c;
         });
         setComments(commentsMap);
         setEditComment(null);
@@ -116,7 +116,7 @@ export default function GalleryItem() {
           
           <div className={styles.gallery}>
             {item.images.map((img, idx) => {
-              const imageId = img;
+              const imageId = item.gallery_images?.[idx]?.id || img;
               return (
                 <div key={idx} className={styles.imageItem}>
                   <div 

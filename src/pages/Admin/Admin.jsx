@@ -450,7 +450,7 @@ export default function Admin() {
     <div className={styles.adminPage}>
       <header className={styles.adminHeader}>
         <a href="/" className={styles.logo} onClick={(e) => { e.preventDefault(); navigate('/'); }}>
-          Yelshanka<span className={styles.logoAccent}>Club</span>
+          Автосервис
         </a>
         <div className={styles.headerRight}>
           <button className={styles.backBtn} onClick={() => navigate('/')}>

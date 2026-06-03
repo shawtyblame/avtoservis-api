@@ -9,11 +9,12 @@ const multer = require('multer');
 const nodemailer = require('nodemailer');
 
 const pool = new Pool({
-  host: 'localhost',
-  port: 5432,
-  database: 'YelshankaClub',
-  user: 'postgres',
-  password: '123'
+  host: process.env.PGHOST || 'localhost',
+  port: parseInt(process.env.PGPORT || '5432'),
+  database: process.env.PGDATABASE || 'YelshankaClub',
+  user: process.env.PGUSER || 'postgres',
+  password: process.env.PGPASSWORD || '123',
+  ...(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } } : {})
 });
 
 const app = express();
@@ -74,6 +75,8 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
+// ==================== AUTH ====================
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { email, password, name } = req.body;
@@ -89,8 +92,8 @@ app.post('/api/auth/register', async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
     const result = await pool.query(
-      'INSERT INTO users (email, password, name) VALUES ($1, $2, $3) RETURNING id',
-      [email, hashedPassword, name || '']
+      'INSERT INTO users (email, password, name, role_id) VALUES ($1, $2, $3, (SELECT id FROM roles WHERE slug = $4)) RETURNING id',
+      [email, hashedPassword, name || '', 'user']
     );
 
     const token = jwt.sign(
@@ -99,9 +102,9 @@ app.post('/api/auth/register', async (req, res) => {
       { expiresIn: '7d' }
     );
 
-    res.status(201).json({ 
-      token, 
-      user: { id: result.rows[0].id, email, name, role: 'user', avatar: null } 
+    res.status(201).json({
+      token,
+      user: { id: result.rows[0].id, email, name, role: 'user', avatar: null }
     });
   } catch (error) {
     console.error('Registration error:', error);
@@ -117,7 +120,10 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Email and password required' });
     }
 
-    const user = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+    const user = await pool.query(`
+      SELECT u.*, r.slug as role FROM users u
+      LEFT JOIN roles r ON r.id = u.role_id
+      WHERE u.email = $1`, [email]);
     if (user.rows.length === 0) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -133,9 +139,9 @@ app.post('/api/auth/login', async (req, res) => {
       { expiresIn: '7d' }
     );
 
-    res.json({ 
-      token, 
-      user: { id: user.rows[0].id, email: user.rows[0].email, name: user.rows[0].name, role: user.rows[0].role, avatar: user.rows[0].avatar } 
+    res.json({
+      token,
+      user: { id: user.rows[0].id, email: user.rows[0].email, name: user.rows[0].name, role: user.rows[0].role, avatar: user.rows[0].avatar }
     });
   } catch (error) {
     console.error('Login error:', error);
@@ -144,7 +150,9 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
-  const user = await pool.query('SELECT id, email, name, role, avatar FROM users WHERE id = $1', [req.user.id]);
+  const user = await pool.query(`
+    SELECT u.id, u.email, u.name, u.avatar, r.slug as role
+    FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [req.user.id]);
   if (user.rows.length === 0) {
     return res.status(404).json({ error: 'User not found' });
   }
@@ -154,11 +162,11 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
 app.put('/api/auth/password', authenticateToken, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    
+
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ error: 'Current and new password are required' });
     }
-    
+
     if (newPassword.length < 6) {
       return res.status(400).json({ error: 'New password must be at least 6 characters' });
     }
@@ -175,7 +183,7 @@ app.put('/api/auth/password', authenticateToken, async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashedPassword, req.user.id]);
-    
+
     res.json({ message: 'Password updated successfully' });
   } catch (error) {
     console.error('Password change error:', error);
@@ -186,15 +194,17 @@ app.put('/api/auth/password', authenticateToken, async (req, res) => {
 app.put('/api/auth/profile', authenticateToken, async (req, res) => {
   try {
     const { name, avatar } = req.body;
-    
+
     if (name !== undefined) {
       await pool.query('UPDATE users SET name = $1 WHERE id = $2', [name, req.user.id]);
     }
     if (avatar !== undefined) {
       await pool.query('UPDATE users SET avatar = $1 WHERE id = $2', [avatar, req.user.id]);
     }
-    
-    const user = await pool.query('SELECT id, email, name, role, avatar FROM users WHERE id = $1', [req.user.id]);
+
+    const user = await pool.query(`
+      SELECT u.id, u.email, u.name, u.avatar, r.slug as role
+      FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [req.user.id]);
     res.json(user.rows[0]);
   } catch (error) {
     console.error('Profile update error:', error);
@@ -202,33 +212,84 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
   }
 });
 
+// ==================== CATEGORIES ====================
+
+app.get('/api/categories', async (req, res) => {
+  const cats = await pool.query('SELECT * FROM categories ORDER BY id');
+  res.json(cats.rows);
+});
+
+// ==================== SERVICES ====================
+
+async function attachServiceImages(services) {
+  if (!services || services.length === 0) return services;
+  const ids = services.map(s => s.id);
+  const images = await pool.query(
+    `SELECT * FROM service_images WHERE service_id = ANY($1) ORDER BY sort_order`,
+    [ids]
+  );
+  const imgMap = {};
+  for (const img of images.rows) {
+    if (!imgMap[img.service_id]) imgMap[img.service_id] = [];
+    imgMap[img.service_id].push(img.url);
+  }
+  return services.map(s => ({
+    ...s,
+    images: imgMap[s.id] || [],
+    image: imgMap[s.id]?.[0] || s.image
+  }));
+}
+
 app.get('/api/services', async (req, res) => {
-  const services = await pool.query('SELECT * FROM services ORDER BY created_at DESC');
-  res.json(services.rows);
+  const services = await pool.query(`
+    SELECT s.*, c.name_ru as category_name, c.slug as category_slug, c.slug as category
+    FROM services s
+    LEFT JOIN categories c ON c.id = s.category_id
+    ORDER BY s.created_at DESC
+  `);
+  res.json(await attachServiceImages(services.rows));
 });
 
 app.get('/api/services/:id', async (req, res) => {
-  const service = await pool.query('SELECT * FROM services WHERE id = $1', [req.params.id]);
+  const service = await pool.query(`
+    SELECT s.*, c.name_ru as category_name, c.slug as category_slug, c.slug as category
+    FROM services s
+    LEFT JOIN categories c ON c.id = s.category_id
+    WHERE s.id = $1
+  `, [req.params.id]);
   if (service.rows.length === 0) {
     return res.status(404).json({ error: 'Service not found' });
   }
-  res.json(service.rows[0]);
+  const result = await attachServiceImages(service.rows);
+  res.json(result[0]);
 });
 
 app.post('/api/services', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const { name_ru, name_en, description_ru, description_en, category, price, image } = req.body;
-    
+    const { name_ru, name_en, description_ru, description_en, category_id, price, images } = req.body;
+
     if (!name_ru) {
       return res.status(400).json({ error: 'Name (RU) is required' });
     }
 
     const result = await pool.query(`
-      INSERT INTO services (name_ru, name_en, description_ru, description_en, category, price, image)
-      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *
-    `, [name_ru, name_en, description_ru, description_en, category, price, image]);
+      INSERT INTO services (name_ru, name_en, description_ru, description_en, category_id, price)
+      VALUES ($1, $2, $3, $4, $5, $6) RETURNING *
+    `, [name_ru, name_en, description_ru, description_en, category_id || null, price || null]);
 
-    res.status(201).json(result.rows[0]);
+    const service = result.rows[0];
+
+    if (images && Array.isArray(images)) {
+      for (let i = 0; i < images.length; i++) {
+        await pool.query(
+          'INSERT INTO service_images (service_id, url, sort_order) VALUES ($1, $2, $3)',
+          [service.id, images[i], i]
+        );
+      }
+    }
+
+    const attached = await attachServiceImages([service]);
+    res.status(201).json(attached[0]);
   } catch (error) {
     console.error('Create service error:', error);
     res.status(500).json({ error: 'Failed to create service' });
@@ -237,17 +298,28 @@ app.post('/api/services', authenticateToken, requireAdmin, async (req, res) => {
 
 app.put('/api/services/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const { name_ru, name_en, description_ru, description_en, category, price, image } = req.body;
-    
+    const { name_ru, name_en, description_ru, description_en, category_id, price, images } = req.body;
+
     await pool.query(`
-      UPDATE services 
-      SET name_ru = $1, name_en = $2, description_ru = $3, description_en = $4, 
-          category = $5, price = $6, image = $7
-      WHERE id = $8
-    `, [name_ru, name_en, description_ru, description_en, category, price, image, req.params.id]);
+      UPDATE services
+      SET name_ru = $1, name_en = $2, description_ru = $3, description_en = $4,
+          category_id = $5, price = $6
+      WHERE id = $7
+    `, [name_ru, name_en, description_ru, description_en, category_id || null, price || null, req.params.id]);
+
+    if (images && Array.isArray(images)) {
+      await pool.query('DELETE FROM service_images WHERE service_id = $1', [req.params.id]);
+      for (let i = 0; i < images.length; i++) {
+        await pool.query(
+          'INSERT INTO service_images (service_id, url, sort_order) VALUES ($1, $2, $3)',
+          [req.params.id, images[i], i]
+        );
+      }
+    }
 
     const service = await pool.query('SELECT * FROM services WHERE id = $1', [req.params.id]);
-    res.json(service.rows[0]);
+    const attached = await attachServiceImages(service.rows);
+    res.json(attached[0]);
   } catch (error) {
     console.error('Update service error:', error);
     res.status(500).json({ error: 'Failed to update service' });
@@ -264,33 +336,76 @@ app.delete('/api/services/:id', authenticateToken, requireAdmin, async (req, res
   }
 });
 
+// ==================== PARTS ====================
+
+async function attachPartImages(parts) {
+  if (!parts || parts.length === 0) return parts;
+  const ids = parts.map(p => p.id);
+  const images = await pool.query(
+    `SELECT * FROM part_images WHERE part_id = ANY($1) ORDER BY sort_order`,
+    [ids]
+  );
+  const imgMap = {};
+  for (const img of images.rows) {
+    if (!imgMap[img.part_id]) imgMap[img.part_id] = [];
+    imgMap[img.part_id].push(img.url);
+  }
+  return parts.map(p => ({
+    ...p,
+    images: imgMap[p.id] || [],
+    image: imgMap[p.id]?.[0] || p.image
+  }));
+}
+
 app.get('/api/parts', async (req, res) => {
-  const parts = await pool.query('SELECT * FROM parts ORDER BY created_at DESC');
-  res.json(parts.rows);
+  const parts = await pool.query(`
+    SELECT p.*, c.name_ru as category_name, c.slug as category_slug, c.slug as category
+    FROM parts p
+    LEFT JOIN categories c ON c.id = p.category_id
+    ORDER BY p.created_at DESC
+  `);
+  res.json(await attachPartImages(parts.rows));
 });
 
 app.get('/api/parts/:id', async (req, res) => {
-  const part = await pool.query('SELECT * FROM parts WHERE id = $1', [req.params.id]);
+  const part = await pool.query(`
+    SELECT p.*, c.name_ru as category_name, c.slug as category_slug, c.slug as category
+    FROM parts p
+    LEFT JOIN categories c ON c.id = p.category_id
+    WHERE p.id = $1
+  `, [req.params.id]);
   if (part.rows.length === 0) {
     return res.status(404).json({ error: 'Part not found' });
   }
-  res.json(part.rows[0]);
+  const result = await attachPartImages(part.rows);
+  res.json(result[0]);
 });
 
 app.post('/api/parts', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const { name_ru, name_en, description_ru, description_en, category, price, image, stock } = req.body;
-    
+    const { name_ru, name_en, description_ru, description_en, category_id, price, image, stock, images } = req.body;
+
     if (!name_ru) {
       return res.status(400).json({ error: 'Name (RU) is required' });
     }
 
     const result = await pool.query(`
-      INSERT INTO parts (name_ru, name_en, description_ru, description_en, category, price, image, stock)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *
-    `, [name_ru, name_en, description_ru, description_en, category, price, image, stock || 0]);
+      INSERT INTO parts (name_ru, name_en, description_ru, description_en, category_id, price, stock)
+      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *
+    `, [name_ru, name_en, description_ru, description_en, category_id || null, price || null, stock || 0]);
 
-    res.status(201).json(result.rows[0]);
+    const part = result.rows[0];
+
+    const imgs = images || (image ? [image] : []);
+    for (let i = 0; i < imgs.length; i++) {
+      await pool.query(
+        'INSERT INTO part_images (part_id, url, sort_order) VALUES ($1, $2, $3)',
+        [part.id, imgs[i], i]
+      );
+    }
+
+    const attached = await attachPartImages([part]);
+    res.status(201).json(attached[0]);
   } catch (error) {
     console.error('Create part error:', error);
     res.status(500).json({ error: 'Failed to create part' });
@@ -299,17 +414,28 @@ app.post('/api/parts', authenticateToken, requireAdmin, async (req, res) => {
 
 app.put('/api/parts/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const { name_ru, name_en, description_ru, description_en, category, price, image, stock } = req.body;
-    
+    const { name_ru, name_en, description_ru, description_en, category_id, price, stock, images } = req.body;
+
     await pool.query(`
-      UPDATE parts 
-      SET name_ru = $1, name_en = $2, description_ru = $3, description_en = $4, 
-          category = $5, price = $6, image = $7, stock = $8
-      WHERE id = $9
-    `, [name_ru, name_en, description_ru, description_en, category, price, image, stock || 0, req.params.id]);
+      UPDATE parts
+      SET name_ru = $1, name_en = $2, description_ru = $3, description_en = $4,
+          category_id = $5, price = $6, stock = $7
+      WHERE id = $8
+    `, [name_ru, name_en, description_ru, description_en, category_id || null, price || null, stock || 0, req.params.id]);
+
+    if (images && Array.isArray(images)) {
+      await pool.query('DELETE FROM part_images WHERE part_id = $1', [req.params.id]);
+      for (let i = 0; i < images.length; i++) {
+        await pool.query(
+          'INSERT INTO part_images (part_id, url, sort_order) VALUES ($1, $2, $3)',
+          [req.params.id, images[i], i]
+        );
+      }
+    }
 
     const part = await pool.query('SELECT * FROM parts WHERE id = $1', [req.params.id]);
-    res.json(part.rows[0]);
+    const attached = await attachPartImages(part.rows);
+    res.json(attached[0]);
   } catch (error) {
     console.error('Update part error:', error);
     res.status(500).json({ error: 'Failed to update part' });
@@ -341,29 +467,73 @@ app.delete('/api/parts/:id', authenticateToken, requireAdmin, async (req, res) =
   }
 });
 
+// ==================== BOOKINGS ====================
+
+async function attachBookingDetails(bookings) {
+  if (!bookings || bookings.length === 0) return bookings;
+  const ids = bookings.map(b => b.id);
+
+  const services = await pool.query(
+    'SELECT * FROM booking_services WHERE booking_id = ANY($1) ORDER BY id',
+    [ids]
+  );
+  const parts = await pool.query(
+    'SELECT * FROM booking_parts WHERE booking_id = ANY($1) ORDER BY id',
+    [ids]
+  );
+
+  const svcMap = {}; const partMap = {};
+  for (const s of services.rows) {
+    if (!svcMap[s.booking_id]) svcMap[s.booking_id] = [];
+    svcMap[s.booking_id].push(s);
+  }
+  for (const p of parts.rows) {
+    if (!partMap[p.booking_id]) partMap[p.booking_id] = [];
+    partMap[p.booking_id].push(p);
+  }
+
+  return bookings.map(b => {
+    const bServices = svcMap[b.id] || [];
+    return {
+      ...b,
+      service: bServices[0]?.service_name || b.service || '',
+      booking_services: bServices,
+      booking_parts: partMap[b.id] || []
+    };
+  });
+}
+
 app.get('/api/bookings', authenticateToken, requireAdmin, async (req, res) => {
   const bookings = await pool.query(`
-    SELECT b.*, u.email as user_email 
-    FROM bookings b 
-    LEFT JOIN users u ON b.user_id = u.id 
+    SELECT b.*, u.email as user_email,
+           bs.name_ru as status_name, bs.slug as status_slug, bs.slug as status,
+           c.make as car_make, c.model as car_model,
+           CASE WHEN c.make IS NOT NULL THEN c.make || COALESCE(' ' || c.model, '') ELSE NULL END as car
+    FROM bookings b
+    LEFT JOIN users u ON b.user_id = u.id
+    LEFT JOIN booking_statuses bs ON bs.id = b.status_id
+    LEFT JOIN cars c ON c.id = b.car_id
     ORDER BY b.created_at DESC
   `);
-  res.json(bookings.rows);
+  res.json(await attachBookingDetails(bookings.rows));
 });
 
 app.get('/api/bookings/my', authenticateToken, async (req, res) => {
-  const bookings = await pool.query(
-    'SELECT * FROM bookings WHERE user_id = $1 OR email = $2 ORDER BY created_at DESC',
-    [req.user.id, req.user.email]
-  );
-  res.json(bookings.rows);
+  const bookings = await pool.query(`
+    SELECT b.*, bs.name_ru as status_name, bs.slug as status_slug, bs.slug as status
+    FROM bookings b
+    LEFT JOIN booking_statuses bs ON bs.id = b.status_id
+    WHERE b.user_id = $1 OR b.email = $2
+    ORDER BY b.created_at DESC
+  `, [req.user.id, req.user.email]);
+  res.json(await attachBookingDetails(bookings.rows));
 });
 
 app.post('/api/bookings', async (req, res) => {
   const client = await pool.connect();
   try {
     const { name, phone, email, car, service, date, message, items } = req.body;
-    
+
     if (!name || !phone || !service) {
       return res.status(400).json({ error: 'Name, phone, and service are required' });
     }
@@ -371,7 +541,7 @@ app.post('/api/bookings', async (req, res) => {
     let userId = null;
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
-    
+
     if (token) {
       try {
         const decoded = jwt.verify(token, JWT_SECRET);
@@ -381,12 +551,39 @@ app.post('/api/bookings', async (req, res) => {
 
     await client.query('BEGIN');
 
+    // Create or find car
+    let carId = null;
+    if (car) {
+      const existingCar = await client.query(
+        'SELECT id FROM cars WHERE make = $1 AND model = $2',
+        [car, '']
+      );
+      if (existingCar.rows.length > 0) {
+        carId = existingCar.rows[0].id;
+      } else {
+        const newCar = await client.query(
+          'INSERT INTO cars (make, model) VALUES ($1, $2) RETURNING id',
+          [car, '']
+        );
+        carId = newCar.rows[0].id;
+      }
+    }
+
     const result = await client.query(`
-      INSERT INTO bookings (user_id, name, phone, email, car, service, date, message)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
-    `, [userId, name, phone, email, car, service, date, message]);
+      INSERT INTO bookings (user_id, car_id, name, phone, email, date, message)
+      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id
+    `, [userId, carId, name, phone, email, date || null, message || null]);
 
     const bookingId = result.rows[0].id;
+
+    // Link service
+    const matchedService = await client.query(
+      'SELECT id FROM services WHERE name_ru = $1 LIMIT 1', [service]
+    );
+    await client.query(
+      'INSERT INTO booking_services (booking_id, service_id, service_name) VALUES ($1, $2, $3)',
+      [bookingId, matchedService.rows[0]?.id || null, service]
+    );
 
     if (items && Array.isArray(items)) {
       for (const item of items) {
@@ -394,6 +591,11 @@ app.post('/api/bookings', async (req, res) => {
           await client.query(
             'UPDATE parts SET stock = stock - $1 WHERE id = $2 AND stock >= $1',
             [item.quantity, item.id]
+          );
+          const part = await client.query('SELECT name_ru, price FROM parts WHERE id = $1', [item.id]);
+          await client.query(
+            'INSERT INTO booking_parts (booking_id, part_id, part_name, quantity, price) VALUES ($1, $2, $3, $4, $5)',
+            [bookingId, item.id, part.rows[0]?.name_ru || '', item.quantity, part.rows[0]?.price || 0]
           );
         }
       }
@@ -414,7 +616,9 @@ app.post('/api/bookings', async (req, res) => {
 app.put('/api/bookings/:id/status', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
-    await pool.query('UPDATE bookings SET status = $1 WHERE id = $2', [status, req.params.id]);
+    const statusRow = await pool.query('SELECT id FROM booking_statuses WHERE slug = $1', [status]);
+    const statusId = statusRow.rows[0]?.id || 1;
+    await pool.query('UPDATE bookings SET status_id = $1 WHERE id = $2', [statusId, req.params.id]);
     res.json({ message: 'Status updated' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to update status' });
@@ -424,12 +628,15 @@ app.put('/api/bookings/:id/status', authenticateToken, requireAdmin, async (req,
 app.put('/api/bookings/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { name, phone, email, car, date, time, message, status } = req.body;
+    const statusRow = await pool.query('SELECT id FROM booking_statuses WHERE slug = $1', [status || 'new']);
+    const statusId = statusRow.rows[0]?.id || 1;
+
     await pool.query(`
-      UPDATE bookings 
-      SET name = $1, phone = $2, email = $3, car = $4, date = $5, time = $6, message = $7, status = $8
-      WHERE id = $9
-    `, [name, phone, email, car, date, time, message, status || 'new', req.params.id]);
-    
+      UPDATE bookings
+      SET name = $1, phone = $2, email = $3, date = $4, time = $5, message = $6, status_id = $7
+      WHERE id = $8
+    `, [name, phone, email, date, time, message, statusId, req.params.id]);
+
     const booking = await pool.query('SELECT * FROM bookings WHERE id = $1', [req.params.id]);
     res.json(booking.rows[0]);
   } catch (error) {
@@ -447,12 +654,34 @@ app.delete('/api/bookings/:id', authenticateToken, requireAdmin, async (req, res
   }
 });
 
+// ==================== GALLERY ====================
+
+async function attachGalleryImages(items) {
+  if (!items || items.length === 0) return items;
+  const ids = items.map(i => i.id);
+  const images = await pool.query(
+    'SELECT * FROM gallery_images WHERE gallery_id = ANY($1) ORDER BY sort_order',
+    [ids]
+  );
+  const imgMap = {};
+  const imgFullMap = {};
+  for (const img of images.rows) {
+    if (!imgMap[img.gallery_id]) imgMap[img.gallery_id] = [];
+    if (!imgFullMap[img.gallery_id]) imgFullMap[img.gallery_id] = [];
+    imgMap[img.gallery_id].push(img.url);
+    imgFullMap[img.gallery_id].push({ id: img.id, url: img.url, sort_order: img.sort_order });
+  }
+  return items.map(item => ({
+    ...item,
+    images: imgMap[item.id] || [],
+    gallery_images: imgFullMap[item.id] || [],
+    image: JSON.stringify(imgMap[item.id] || [])
+  }));
+}
+
 app.get('/api/gallery', async (req, res) => {
   const gallery = await pool.query('SELECT * FROM gallery ORDER BY created_at DESC');
-  gallery.rows.forEach(item => {
-    item.images = JSON.parse(item.image || '[]');
-  });
-  res.json(gallery.rows);
+  res.json(await attachGalleryImages(gallery.rows));
 });
 
 app.get('/api/gallery/:id', async (req, res) => {
@@ -460,27 +689,36 @@ app.get('/api/gallery/:id', async (req, res) => {
   if (item.rows.length === 0) {
     return res.status(404).json({ error: 'Gallery item not found' });
   }
-  item.rows[0].images = JSON.parse(item.rows[0].image || '[]');
-  res.json(item.rows[0]);
+  const result = await attachGalleryImages(item.rows);
+  res.json(result[0]);
 });
 
 app.post('/api/gallery', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { title_ru, title_en, description_ru, description_en, images } = req.body;
-    
+
     if (!title_ru) {
       return res.status(400).json({ error: 'Title is required' });
     }
 
-    const imagesJson = JSON.stringify(images);
-    
     const result = await pool.query(`
-      INSERT INTO gallery (title_ru, title_en, description_ru, description_en, image)
-      VALUES ($1, $2, $3, $4, $5) RETURNING *
-    `, [title_ru, title_en, description_ru, description_en, imagesJson]);
+      INSERT INTO gallery (title_ru, title_en, description_ru, description_en)
+      VALUES ($1, $2, $3, $4) RETURNING *
+    `, [title_ru, title_en, description_ru, description_en]);
 
-    result.rows[0].images = JSON.parse(result.rows[0].image || '[]');
-    res.status(201).json(result.rows[0]);
+    const item = result.rows[0];
+
+    if (images && Array.isArray(images)) {
+      for (let i = 0; i < images.length; i++) {
+        await pool.query(
+          'INSERT INTO gallery_images (gallery_id, url, sort_order) VALUES ($1, $2, $3)',
+          [item.id, images[i], i]
+        );
+      }
+    }
+
+    const attached = await attachGalleryImages([item]);
+    res.status(201).json(attached[0]);
   } catch (error) {
     console.error('Create gallery error:', error);
     res.status(500).json({ error: 'Failed to create gallery item: ' + error.message });
@@ -490,20 +728,26 @@ app.post('/api/gallery', authenticateToken, requireAdmin, async (req, res) => {
 app.put('/api/gallery/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { title_ru, title_en, description_ru, description_en, images } = req.body;
-    
-    const imagesJson = Array.isArray(images) ? JSON.stringify(images) : images;
-    
+
     await pool.query(`
-      UPDATE gallery 
-      SET title_ru = $1, title_en = $2, description_ru = $3, description_en = $4, image = $5
-      WHERE id = $6
-    `, [title_ru, title_en, description_ru, description_en, imagesJson, req.params.id]);
+      UPDATE gallery
+      SET title_ru = $1, title_en = $2, description_ru = $3, description_en = $4
+      WHERE id = $5
+    `, [title_ru, title_en, description_ru, description_en, req.params.id]);
+
+    if (images && Array.isArray(images)) {
+      await pool.query('DELETE FROM gallery_images WHERE gallery_id = $1', [req.params.id]);
+      for (let i = 0; i < images.length; i++) {
+        await pool.query(
+          'INSERT INTO gallery_images (gallery_id, url, sort_order) VALUES ($1, $2, $3)',
+          [req.params.id, images[i], i]
+        );
+      }
+    }
 
     const item = await pool.query('SELECT * FROM gallery WHERE id = $1', [req.params.id]);
-    if (item.rows[0].image) {
-      item.rows[0].images = JSON.parse(item.rows[0].image);
-    }
-    res.json(item.rows[0]);
+    const attached = await attachGalleryImages(item.rows);
+    res.json(attached[0]);
   } catch (error) {
     console.error('Update gallery error:', error);
     res.status(500).json({ error: 'Failed to update gallery item' });
@@ -521,7 +765,13 @@ app.delete('/api/gallery/:id', authenticateToken, requireAdmin, async (req, res)
 
 app.get('/api/gallery/:id/comments', async (req, res) => {
   try {
-    const comments = await pool.query('SELECT * FROM gallery_comments WHERE gallery_id = $1 ORDER BY image_id', [req.params.id]);
+    const comments = await pool.query(`
+      SELECT gc.*, gi.url as image_url
+      FROM gallery_comments gc
+      LEFT JOIN gallery_images gi ON gi.id = gc.image_fk_id
+      WHERE gc.gallery_id = $1
+      ORDER BY gc.image_fk_id, gc.id
+    `, [req.params.id]);
     res.json(comments.rows);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch comments' });
@@ -530,22 +780,35 @@ app.get('/api/gallery/:id/comments', async (req, res) => {
 
 app.post('/api/gallery/:id/comments', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const { image_id, comment_ru, comment_en } = req.body;
-    if (!image_id || !comment_ru) {
+    const { image_fk_id, comment_ru, comment_en } = req.body;
+    if (!image_fk_id || !comment_ru) {
       return res.status(400).json({ error: 'Image ID and comment (RU) are required' });
     }
-    
-    const existing = await pool.query('SELECT id FROM gallery_comments WHERE gallery_id = $1 AND image_id = $2', [req.params.id, image_id]);
-    
+
+    const existing = await pool.query(
+      'SELECT id FROM gallery_comments WHERE gallery_id = $1 AND image_fk_id = $2',
+      [req.params.id, image_fk_id]
+    );
+
     if (existing.rows.length > 0) {
-      await pool.query('UPDATE gallery_comments SET comment_ru = $1, comment_en = $2 WHERE gallery_id = $3 AND image_id = $4',
-        [comment_ru, comment_en || '', req.params.id, image_id]);
+      await pool.query(
+        'UPDATE gallery_comments SET comment_ru = $1, comment_en = $2 WHERE gallery_id = $3 AND image_fk_id = $4',
+        [comment_ru, comment_en || '', req.params.id, image_fk_id]
+      );
     } else {
-      await pool.query('INSERT INTO gallery_comments (gallery_id, image_id, comment_ru, comment_en) VALUES ($1, $2, $3, $4)',
-        [req.params.id, image_id, comment_ru, comment_en || '']);
+      await pool.query(
+        'INSERT INTO gallery_comments (gallery_id, image_fk_id, comment_ru, comment_en) VALUES ($1, $2, $3, $4)',
+        [req.params.id, image_fk_id, comment_ru, comment_en || '']
+      );
     }
-    
-    const comments = await pool.query('SELECT * FROM gallery_comments WHERE gallery_id = $1 ORDER BY image_id', [req.params.id]);
+
+    const comments = await pool.query(`
+      SELECT gc.*, gi.url as image_url
+      FROM gallery_comments gc
+      LEFT JOIN gallery_images gi ON gi.id = gc.image_fk_id
+      WHERE gc.gallery_id = $1
+      ORDER BY gc.image_fk_id, gc.id
+    `, [req.params.id]);
     res.json(comments.rows);
   } catch (error) {
     console.error('Comment error:', error);
@@ -562,6 +825,8 @@ app.delete('/api/gallery/:id/comments/:commentId', authenticateToken, requireAdm
   }
 });
 
+// ==================== UPLOAD ====================
+
 app.post('/api/upload', authenticateToken, requireAdmin, upload.array('images', 10), (req, res) => {
   try {
     if (!req.files || req.files.length === 0) {
@@ -575,6 +840,23 @@ app.post('/api/upload', authenticateToken, requireAdmin, upload.array('images', 
   }
 });
 
+app.delete('/api/upload/:filename', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const filename = req.params.filename;
+    const filepath = path.join(uploadsDir, filename);
+    if (fs.existsSync(filepath)) {
+      fs.unlinkSync(filepath);
+      res.json({ message: 'File deleted' });
+    } else {
+      res.status(404).json({ error: 'File not found' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: 'Delete failed' });
+  }
+});
+
+// ==================== CONTACTS ====================
+
 app.get('/api/contacts', async (req, res) => {
   const contacts = await pool.query('SELECT * FROM contacts ORDER BY order_num');
   res.json(contacts.rows);
@@ -583,7 +865,7 @@ app.get('/api/contacts', async (req, res) => {
 app.post('/api/feedback', async (req, res) => {
   try {
     const { name, phone, email, message } = req.body;
-    
+
     if (!name || !message) {
       return res.status(400).json({ error: 'Name and message are required' });
     }
@@ -594,7 +876,7 @@ app.post('/api/feedback', async (req, res) => {
     await transporter.sendMail({
       from: 'yelshanka.club@gmail.com',
       to: toEmail,
-      subject: `Новая заявка с сайта YelshankaClub от ${name}`,
+      subject: `Новая заявка с сайта Автосервис от ${name}`,
       text: `Имя: ${name}\nТелефон: ${phone}\nEmail: ${email}\n\nСообщение:\n${message}`
     });
 
@@ -644,20 +926,7 @@ app.delete('/api/contacts/:id', authenticateToken, requireAdmin, async (req, res
   }
 });
 
-app.delete('/api/upload/:filename', authenticateToken, requireAdmin, (req, res) => {
-  try {
-    const filename = req.params.filename;
-    const filepath = path.join(uploadsDir, filename);
-    if (fs.existsSync(filepath)) {
-      fs.unlinkSync(filepath);
-      res.json({ message: 'File deleted' });
-    } else {
-      res.status(404).json({ error: 'File not found' });
-    }
-  } catch (error) {
-    res.status(500).json({ error: 'Delete failed' });
-  }
-});
+// ==================== SPA FALLBACK ====================
 
 app.use((req, res) => {
   res.sendFile(path.join(__dirname, '../dist/index.html'));

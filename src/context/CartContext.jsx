@@ -5,9 +5,9 @@ const CartContext = createContext(null);
 
 const getCartKey = (userId) => {
   if (userId) {
-    return `yelshanka-club-cart-user-${userId}`;
+    return `avtoservis-cart-user-${userId}`;
   }
-  return 'yelshanka-club-cart-guest';
+  return 'avtoservis-cart-guest';
 };
 
 function loadCartFromStorage(userId) {

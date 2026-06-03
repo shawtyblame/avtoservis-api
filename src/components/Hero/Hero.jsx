@@ -16,7 +16,7 @@ export default function Hero() {
       <div className={styles.overlay}></div>
       
       <div className={styles.heroContent}>
-        <img src="/logoyelshanka-Photoroom.png" alt="YelshankaClub" className={styles.heroLogo} />
+        <img src="/logo-avtoservis.png" alt="Автосервис" className={styles.heroLogo} />
         <button className={styles.heroCta} onClick={scrollToCatalog}>
           {t('hero.cta')}
         </button>

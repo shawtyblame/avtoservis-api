@@ -16,7 +16,7 @@ export function AuthProvider({ children }) {
     });
     
     if (!res.ok) {
-      let errorMessage = 'Login failed';
+      let errorMessage = 'Ошибка';
       try {
         const data = await res.json();
         errorMessage = data.error || errorMessage;
@@ -42,7 +42,7 @@ export function AuthProvider({ children }) {
     });
     
     if (!res.ok) {
-      let errorMessage = 'Registration failed';
+      let errorMessage = 'Ошибка регестрации';
       try {
         const data = await res.json();
         errorMessage = data.error || errorMessage;

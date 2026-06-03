@@ -55,7 +55,7 @@ export default function Header() {
       <header className={`${styles.header} ${scrolled ? styles.scrolled : ''}`}>
         <div className={styles.headerInner}>
           <Link to="/" className={styles.logo}>
-            YelshankaClub
+            Автосервис
           </Link>
 
           <nav className={styles.nav}>

@@ -1,5 +1,5 @@
 {
-  "name": "yelshanka-club",
+  "name": "avtoservis",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -9,7 +9,8 @@
     "dev:all": "npm run dev:server & npm run dev",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "npm run build && node server/index.cjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
